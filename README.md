@@ -132,3 +132,6 @@ cargo build --release                # target\release\StockBar.exe
 
 日志：`STOCKBAR_LOG=StockBar=debug cargo run`（过滤器认 crate 名，大小写要和 `StockBar` 一致；
 写 `stockbar=debug` 一条都匹配不上）。release 没有控制台，日志不可见。
+
+## 社区
+感谢 [LINUX DO](https://linux.do) 开源社区提供交流与分享平台。
