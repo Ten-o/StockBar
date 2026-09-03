@@ -1,0 +1,79 @@
+# 推一次代码就编译一次：跑 fmt / clippy / 测试，再出一个 release 版 exe。
+# 打 v* 标签时额外把那个 exe 挂到 Releases 上（用的就是刚测过的那一份，不重新编）。
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  # Actions 页面上手动点一下也能跑。
+  workflow_dispatch:
+
+# 同一分支上新的推送把旧的跑停掉，省时间。标签那次不取消，它要发版。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    # 只在 Windows 上编：UI 全是 Win32，别的平台连编译都过不去。
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      # 缓存 ~/.cargo 和 target，第二次起编译快很多。
+      - uses: Swatinem/rust-cache@v2
+
+      - name: 排版
+        run: cargo fmt --all -- --check
+
+      - name: clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      # 联网的那几个体检是 #[ignore] 的，这里不跑，CI 不该依赖东财和腾讯还活着。
+      - name: 测试
+        run: cargo test --locked
+
+      # crt-static 由 .cargo/config.toml 带上，产物是单文件。
+      - name: 编 release
+        run: cargo build --release --locked
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: StockBar-windows-x64
+          path: target/release/StockBar.exe
+          if-no-files-found: error
+
+  release:
+    # 只有 v* 标签才发版，普通推送到此为止。
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: StockBar-windows-x64
+          path: dist
+
+      - name: 建 Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" dist/StockBar.exe \
+            --title "StockBar $TAG" \
+            --generate-notes

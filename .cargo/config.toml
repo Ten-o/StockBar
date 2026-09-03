@@ -1,0 +1,4 @@
+# 静态链接 MSVC 运行库：这样发布出去就是「单一个 exe」，
+# 目标机器不需要装 VC++ 运行库（否则会缺 VCRUNTIME140.dll）。
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
