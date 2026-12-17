@@ -648,9 +648,142 @@ pub struct MarketClient {
     http: reqwest::Client,
 }
 
+/// 环境变量里已经写了代理时交给 reqwest 自己处理；否则看看 Windows 的
+/// 「系统代理」有没有打开——Clash 这类工具打开系统代理时只写注册表，而
+/// reqwest 这边关掉了默认特性，不会自己去读。
+fn configured_proxy() -> Option<String> {
+    const VARS: [&str; 6] = [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ];
+    if VARS.iter().any(|name| std::env::var_os(name).is_some()) {
+        return None;
+    }
+    system_proxy()
+}
+
+/// 解析注册表里的 `ProxyServer`：可能是 `host:port`，也可能是
+/// `http=host:port;https=host:port;ftp=...` 这种按协议列出的写法。
+fn parse_proxy_server(raw: &str) -> Option<String> {
+    let mut http = None;
+    let mut https = None;
+    let mut plain = None;
+    for part in raw.split(';') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        match part.split_once('=') {
+            Some((scheme, value)) if scheme.trim().eq_ignore_ascii_case("http") => {
+                http = Some(value.trim().to_string());
+            }
+            Some((scheme, value)) if scheme.trim().eq_ignore_ascii_case("https") => {
+                https = Some(value.trim().to_string());
+            }
+            Some(_) => {}
+            None => plain = Some(part.to_string()),
+        }
+    }
+    let host = http.or(https).or(plain)?;
+    if host.is_empty() {
+        return None;
+    }
+    Some(if host.contains("://") {
+        host
+    } else {
+        format!("http://{host}")
+    })
+}
+
+#[cfg(windows)]
+fn system_proxy() -> Option<String> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
+    };
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn read(key: &[u16], name: &str, kind: u32, buffer: &mut [u8]) -> Option<u32> {
+        let name = wide(name);
+        let mut size = buffer.len() as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                name.as_ptr(),
+                kind,
+                std::ptr::null_mut(),
+                buffer.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        (status == ERROR_SUCCESS).then_some(size)
+    }
+
+    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+    let mut flag = [0u8; 4];
+    let enabled = read(&key, "ProxyEnable", RRF_RT_REG_DWORD, &mut flag)
+        .is_some_and(|size| size >= 4 && u32::from_ne_bytes(flag) != 0);
+
+    let mut buffer = vec![0u8; 1024];
+    let bytes = read(&key, "ProxyServer", RRF_RT_REG_SZ, &mut buffer)?;
+    let units: Vec<u16> = buffer[..bytes as usize]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_ne_bytes(*pair))
+        .collect();
+    let raw = String::from_utf16_lossy(&units);
+    let proxy = parse_proxy_server(raw.trim_matches(char::from(0)))?;
+    if enabled || local_proxy_alive(&proxy) {
+        Some(proxy)
+    } else {
+        None
+    }
+}
+
+/// 系统代理开关关着，但 `ProxyServer` 里往往还留着上一次的本地代理地址
+/// （Clash 这类工具关闭系统代理时不会清掉它）。指向本机而且端口确实在听的
+/// 话，就说明那个代理正跑着，直接用上比直连被东财掐死强。
+#[cfg(windows)]
+fn local_proxy_alive(proxy: &str) -> bool {
+    use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+    use std::time::Duration;
+
+    let Some(host) = proxy.strip_prefix("http://") else {
+        return false;
+    };
+    let host = host.split('/').next().unwrap_or(host);
+    let name = host.rsplit_once(':').map(|(name, _)| name).unwrap_or(host);
+    if !matches!(name, "127.0.0.1" | "localhost" | "[::1]") {
+        return false;
+    }
+    let Some(addr) = host
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut addrs| addrs.next())
+    else {
+        return false;
+    };
+    let addr: SocketAddr = addr;
+    TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
+}
+
+#[cfg(not(windows))]
+fn system_proxy() -> Option<String> {
+    None
+}
+
 impl MarketClient {
     pub fn new() -> Result<Self> {
-        let http = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .user_agent(USER_AGENT)
             // 只说 HTTP/1.1，这一行是 K 线一直拿不到的解药。
             //
@@ -667,9 +800,14 @@ impl MarketClient {
             .timeout(std::time::Duration::from_secs(8))
             .connect_timeout(std::time::Duration::from_secs(5))
             // 连接留太久会被对端先掐掉，再拿来用就是一次必败的请求。
-            .pool_idle_timeout(std::time::Duration::from_secs(20))
-            .build()
-            .context("构建 HTTP 客户端失败")?;
+            .pool_idle_timeout(std::time::Duration::from_secs(20));
+        if let Some(proxy) = configured_proxy() {
+            match reqwest::Proxy::all(&proxy) {
+                Ok(proxy) => builder = builder.proxy(proxy),
+                Err(err) => tracing::warn!("忽略无法解析的代理 {proxy}: {err}"),
+            }
+        }
+        let http = builder.build().context("构建 HTTP 客户端失败")?;
         Ok(Self { http })
     }
 
@@ -863,6 +1001,25 @@ fn market_of_suffix(suffix: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `ProxyServer` 的两种写法都要能解析成 reqwest 的代理地址。
+    #[test]
+    fn parses_system_proxy_server() {
+        assert_eq!(
+            parse_proxy_server("127.0.0.1:7890").as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            parse_proxy_server("http=127.0.0.1:7890;https=127.0.0.1:7891").as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            parse_proxy_server("ftp=127.0.0.1:21;https=127.0.0.1:7891").as_deref(),
+            Some("http://127.0.0.1:7891")
+        );
+        assert_eq!(parse_proxy_server("  "), None);
+        assert_eq!(parse_proxy_server("ftp=127.0.0.1:21"), None);
+    }
 
     #[test]
     fn normalizes_common_inputs() {

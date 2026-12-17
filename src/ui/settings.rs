@@ -39,7 +39,7 @@ pub const CLASS: &str = "StockBarSettings";
 // 版面尺寸，单位是 96 DPI 下的像素。
 const PAD: i32 = 18;
 const WIDTH: i32 = 600;
-const HEIGHT: i32 = 470;
+const HEIGHT: i32 = 490;
 const TITLE_H: i32 = 44;
 /// 左边那列分节标签：多宽、每颗多高、彼此隔多远，以及它和正文之间的空档。
 const SIDE_W: i32 = 96;
@@ -782,6 +782,24 @@ impl Window {
                 Some(Field::Columns),
                 numbers(&[1, 2, 3, 4, 5, 6], Tweak::Columns),
             ),
+            self.line(flow, "轮播秒", None, {
+                let mut items = Vec::new();
+                for secs in [2u32, 3, 5, 10] {
+                    items.push((format!("{secs} 秒"), Hit::Chip(Tweak::ScrollSecs(secs))));
+                }
+                items
+            }),
+            self.line(
+                flow,
+                "滚动速度",
+                None,
+                vec![
+                    ("关闭".to_string(), Hit::Chip(Tweak::ScrollMs(0))),
+                    ("快".to_string(), Hit::Chip(Tweak::ScrollMs(120))),
+                    ("中".to_string(), Hit::Chip(Tweak::ScrollMs(220))),
+                    ("慢".to_string(), Hit::Chip(Tweak::ScrollMs(360))),
+                ],
+            ),
             self.line(flow, "最大宽度", Some(Field::MaxWidth), widths),
             self.line(flow, "水平偏移", Some(Field::OffsetX), offsets),
             self.line(flow, "主题", None, themes),
@@ -803,6 +821,7 @@ impl Window {
                 switches(&[
                     ("开启", Tweak::Enabled),
                     ("贴进任务栏", Tweak::Embed),
+                    ("自动滚动", Tweak::Scroll),
                     ("托盘图标", Tweak::Tray),
                 ]),
             ),
@@ -1409,6 +1428,9 @@ fn active(hit: Hit, live: &Live, renaming: bool) -> bool {
         Tweak::ShowPct => bar.show_pct,
         Tweak::Enabled => bar.enabled,
         Tweak::Embed => bar.embed,
+        Tweak::Scroll => bar.scroll,
+        Tweak::ScrollSecs(secs) => bar.scroll_secs == secs,
+        Tweak::ScrollMs(ms) => bar.scroll_ms == ms,
         Tweak::Interval(secs) => live.interval_secs == secs,
         Tweak::SlowWhenClosed => live.slow_when_closed,
         Tweak::Tray => live.tray,

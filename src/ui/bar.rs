@@ -4,6 +4,8 @@
 //! `UpdateLayeredWindow` 的逐像素 alpha 能真正透出背景。内容排成
 //! 行 × 列的网格，每格一只标的，同一列的数字右对齐，看着像张表。
 
+use std::time::{Duration, Instant};
+
 use tracing::{debug, warn};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -48,6 +50,9 @@ struct Layout {
     columns: Vec<Column>,
     /// 装不下的标的数量，会在末尾提示。
     hidden: usize,
+    /// 轮播一共几页，以及当前显示的是第几页（从 0 起）。
+    pages: usize,
+    page: usize,
     width: i32,
     height: i32,
     /// 行与行之间的空隙。任务栏矮、行数多的时候会被压到 1 或 0。
@@ -63,6 +68,14 @@ struct Placement {
     y: i32,
     width: i32,
     height: i32,
+}
+
+/// 正在进行的翻页动画：从哪页滑到哪页，什么时候开始的。
+#[derive(Clone, Copy)]
+struct Slide {
+    from: usize,
+    to: usize,
+    start: Instant,
 }
 
 pub struct Bar {
@@ -85,6 +98,13 @@ pub struct Bar {
     signature: u64,
     /// 上一帧实际用上的行 × 列，外观设置窗口拿它做提示。
     grid: (u32, u32),
+    /// 当前显示第几页、一共几页。只有装不下并且开着轮播时页数才大于 1。
+    page: usize,
+    pages: usize,
+    /// 上一页是什么时候翻过来的。
+    flipped: Instant,
+    /// 正在播放的滑入滑出动画。
+    slide: Option<Slide>,
 }
 
 impl Bar {
@@ -125,6 +145,10 @@ impl Bar {
             placed: Placement::default(),
             signature: 0,
             grid: (1, 1),
+            page: 0,
+            pages: 1,
+            flipped: Instant::now(),
+            slide: None,
         };
         bar.attach(cfg.embed);
         unsafe { ShowWindow(bar.hwnd, SW_SHOWNOACTIVATE) };
@@ -298,6 +322,8 @@ impl Bar {
                 width,
             }],
             hidden: 0,
+            pages: 1,
+            page: 0,
             width,
             height: self.line_height,
             row_gap: 0,
@@ -306,15 +332,19 @@ impl Bar {
     }
 
     /// 把自选排成行 × 列的网格。列宽按列内最宽的那格算，所以上下行是对齐的。
+    ///
+    /// 一格装不下全部标的时，按 `rows × columns` 分页；开着 `scroll` 就由
+    /// [`Bar::tick`] 定时翻页，所有标的都能轮到。
     fn layout(
         &self,
         cfg: &BarConfig,
         snapshot: &Snapshot,
         status: Option<&str>,
         palette: &BarTheme,
-        budget: i32,
-        height: i32,
+        viewport: (i32, i32),
+        wanted_page: usize,
     ) -> Layout {
+        let (budget, height) = viewport;
         if let Some(message) = status {
             return self.single(message, palette.text);
         }
@@ -340,38 +370,75 @@ impl Bar {
             scale(GAP_ROW, self.dpi),
         );
 
+        let total = snapshot.rows.len();
         let mut best: Option<Layout> = None;
         for wanted in (1..=cfg.columns.max(1) as usize).rev() {
-            let visible = snapshot.rows.len().min(rows * wanted);
-            let used = visible.div_ceil(rows).min(wanted).max(1);
+            let capacity = rows * wanted;
+            // 关掉轮播时永远只有一页，剩下的压成「+N」。
+            let pages = if cfg.scroll {
+                total.div_ceil(capacity).max(1)
+            } else {
+                1
+            };
+            let page = wanted_page.min(pages - 1);
+            let page_start = page * capacity;
+            let visible = if pages > 1 {
+                total
+            } else {
+                total.min(capacity)
+            };
+            let used = if pages > 1 {
+                wanted
+            } else {
+                visible.div_ceil(rows).min(wanted).max(1)
+            };
 
-            let mut columns: Vec<Column> = Vec::with_capacity(used);
-            for index in 0..used {
-                let cells: Vec<Cell> = snapshot.rows[..visible]
-                    .iter()
-                    .enumerate()
-                    .filter(|(order, _)| order % used == index)
-                    .map(|(_, row)| self.cell(row, cfg, palette))
-                    .collect();
-                let count = cells.first().map_or(0, |cell| cell.pieces.len());
-                let mut slots = vec![0; count];
-                for cell in &cells {
-                    for (slot, piece) in slots.iter_mut().zip(&cell.pieces) {
-                        *slot = (*slot).max(piece.width);
-                    }
+            // 列宽按「这列在所有页里出现过的最宽那格」算，翻页时条子不会忽宽忽窄。
+            let mut columns: Vec<Column> = (0..used)
+                .map(|_| Column {
+                    cells: Vec::new(),
+                    slots: Vec::new(),
+                    width: 0,
+                })
+                .collect();
+            for (index, row) in snapshot.rows[..visible].iter().enumerate() {
+                let cell = self.cell(row, cfg, palette);
+                let column = &mut columns[index % capacity % used];
+                if column.slots.len() < cell.pieces.len() {
+                    column.slots.resize(cell.pieces.len(), 0);
                 }
-                let width = slots.iter().sum::<i32>() + gap_piece * (count.max(1) as i32 - 1);
-                columns.push(Column {
-                    cells,
-                    slots,
-                    width,
-                });
+                for (slot, piece) in column.slots.iter_mut().zip(&cell.pieces) {
+                    *slot = (*slot).max(piece.width);
+                }
+                if index >= page_start && index < page_start + capacity {
+                    column.cells.push(cell);
+                }
+            }
+            for column in &mut columns {
+                let count = column.slots.len();
+                column.width =
+                    column.slots.iter().sum::<i32>() + gap_piece * (count.max(1) as i32 - 1);
             }
 
+            let hidden = if pages > 1 { 0 } else { total - visible };
             let mut width = columns.iter().map(|column| column.width).sum::<i32>()
                 + gap_column * (used as i32 - 1);
-            let hidden = snapshot.rows.len() - visible;
-            if hidden > 0 {
+            if pages > 1 {
+                let text = format!("{}/{}", page + 1, pages);
+                let mut piece = self.piece(&text, palette.subtle, false, false);
+                // 宽度按最大页号预留，翻页时不会因为「9/10」变「10/10」抖一下。
+                piece.width = self
+                    .measure(&utf16(&format!("{pages}/{pages}")), false)
+                    .max(piece.width);
+                width += gap_column + piece.width;
+                columns.push(Column {
+                    slots: vec![piece.width],
+                    width: piece.width,
+                    cells: vec![Cell {
+                        pieces: vec![piece],
+                    }],
+                });
+            } else if hidden > 0 {
                 let piece = self.piece(&format!("+{hidden}"), palette.subtle, false, false);
                 width += gap_column + piece.width;
                 columns.push(Column {
@@ -386,6 +453,8 @@ impl Bar {
             let layout = Layout {
                 columns,
                 hidden,
+                pages,
+                page,
                 width,
                 height: rows as i32 * self.line_height + (rows as i32 - 1) * gap_row,
                 row_gap: gap_row,
@@ -526,13 +595,24 @@ impl Bar {
             snapshot,
             status,
             &palette,
-            (room.width - 2 * pad).max(0),
-            room.height,
+            ((room.width - 2 * pad).max(0), room.height),
+            self.page,
         );
         let place = self.plan(layout.width + 2 * pad, self.dpi, cfg);
         self.grid = layout.grid;
+        self.page = layout.page;
+        if layout.pages != self.pages {
+            self.pages = layout.pages;
+            // 页数变了重新计时，刚多出一页时别立刻翻走。
+            self.flipped = Instant::now();
+            self.slide = None;
+        }
+        if let Some(slide) = self.slide
+            && (slide.to != self.page || slide.from >= self.pages || layout.pages <= 1)
+        {
+            self.slide = None;
+        }
 
-        let signature = signature(&place, &layout, &palette, cfg.backdrop);
         if place != self.placed {
             let after = if self.embedded {
                 HWND_TOP
@@ -552,15 +632,101 @@ impl Bar {
             };
             self.placed = place;
         }
+
+        // 滑动中每帧都重画，不走指纹跳过。
+        if let Some(slide) = self.slide {
+            let from_layout = self.layout(
+                cfg,
+                snapshot,
+                status,
+                &palette,
+                ((room.width - 2 * pad).max(0), room.height),
+                slide.from,
+            );
+            let ms = cfg.scroll_ms.clamp(1, 2000) as f32;
+            let progress = (slide.start.elapsed().as_secs_f32() * 1000.0 / ms).clamp(0.0, 1.0);
+            self.signature = 0;
+            self.paint_slide(place, &from_layout, &layout, progress, &palette, cfg);
+            return;
+        }
+
+        let signature = signature(&place, &layout, &palette, cfg.backdrop);
         if signature != self.signature || self.canvas.is_none() {
             self.signature = signature;
             self.paint(place, &layout, &palette, cfg);
         }
     }
+
+    /// 定时推进：到点就翻页，翻页时把滑入滑出动画走完。
+    pub fn tick(&mut self, cfg: &BarConfig, snapshot: &Snapshot, status: Option<&str>) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        if let Some(slide) = self.slide {
+            let ms = cfg.scroll_ms.clamp(1, 2000) as u128;
+            if slide.start.elapsed().as_millis() >= ms {
+                self.slide = None;
+                self.page = slide.to;
+                self.flipped = Instant::now();
+            }
+            self.render(cfg, snapshot, status);
+            return;
+        }
+        if !cfg.scroll || self.pages <= 1 {
+            return;
+        }
+        let wait = Duration::from_secs(cfg.scroll_secs.clamp(1, 60) as u64);
+        if self.flipped.elapsed() < wait {
+            return;
+        }
+        let from = self.page;
+        let to = (self.page + 1) % self.pages;
+        self.page = to;
+        self.flipped = Instant::now();
+        if cfg.scroll_ms == 0 {
+            self.render(cfg, snapshot, status);
+            return;
+        }
+        self.slide = Some(Slide {
+            from,
+            to,
+            start: Instant::now(),
+        });
+        self.render(cfg, snapshot, status);
+    }
 }
 
 impl Bar {
     fn paint(&mut self, place: Placement, layout: &Layout, palette: &BarTheme, cfg: &BarConfig) {
+        self.compose(place, &[(layout, 0)], palette, cfg);
+    }
+
+    /// 翻页动画：旧页往左滑出，新页从右边滑进来。
+    fn paint_slide(
+        &mut self,
+        place: Placement,
+        from: &Layout,
+        to: &Layout,
+        progress: f32,
+        palette: &BarTheme,
+        cfg: &BarConfig,
+    ) {
+        let width = place.width.max(1) as f32;
+        // smoothstep：起步和收尾都缓一下，比匀速看着自然。
+        let eased = progress * progress * (3.0 - 2.0 * progress);
+        let out = -(eased * width).round() as i32;
+        let into = ((1.0 - eased) * width).round() as i32;
+        self.compose(place, &[(from, out), (to, into)], palette, cfg);
+    }
+
+    /// 把一到两页内容画进同一张画布，`dx` 是每页的横向偏移（动画用）。
+    fn compose(
+        &mut self,
+        place: Placement,
+        pages: &[(&Layout, i32)],
+        palette: &BarTheme,
+        cfg: &BarConfig,
+    ) {
         let (width, height) = (place.width.max(1), place.height.max(1));
         let stale = self
             .canvas
@@ -576,20 +742,22 @@ impl Bar {
         let pad = scale(PAD_X, self.dpi);
         let gap_piece = scale(GAP_PIECE, self.dpi);
         let gap_column = scale(GAP_COLUMN, self.dpi);
-        let gap_row = layout.row_gap;
         let plate_pad = scale(PLATE_PAD_Y, self.dpi);
         let radius = scale(PLATE_RADIUS, self.dpi) as f32;
         let hwnd = self.hwnd;
+        let layout_height = pages.first().map_or(height, |(layout, _)| layout.height);
 
         let (canvas, mask) = match (&mut self.canvas, &mut self.mask) {
             (Some(canvas), Some(mask)) => (canvas, mask),
             _ => return,
         };
         canvas.fill(TRANSPARENT_HIT);
+        // 滑动的每一帧旧文字位置都不一样，遮罩不清会拖出残影。
+        mask.fill(0);
 
         // mac 控制中心那种圆角底板：既是装饰，也保证文字在任何壁纸上都读得清。
         if cfg.backdrop {
-            let inset = ((height - layout.height) / 2 - plate_pad).max(0) as f32;
+            let inset = ((height - layout_height) / 2 - plate_pad).max(0) as f32;
             let plate = Rect::new(0, 0, width, height).inset(0.5, inset.max(0.5));
             paint::fill_round_rect(canvas, plate, radius, palette.plate, palette.plate_alpha);
             paint::stroke_round_rect(
@@ -605,24 +773,26 @@ impl Bar {
         let Some(mut text) = Text::new(canvas, mask) else {
             return;
         };
-        let top = ((height - layout.height) / 2).max(0);
-        let mut x = pad;
-        for column in &layout.columns {
-            for (order, cell) in column.cells.iter().enumerate() {
-                let y = top + order as i32 * (line + gap_row);
-                let mut slot_x = x;
-                for (piece, slot) in cell.pieces.iter().zip(&column.slots) {
-                    let at = if piece.right {
-                        slot_x + slot - piece.width
-                    } else {
-                        slot_x
-                    };
-                    text.font(if piece.bold { strong } else { regular }, line);
-                    text.draw(at, y, &piece.text, piece.width, piece.color, 255);
-                    slot_x += slot + gap_piece;
+        for &(layout, dx) in pages {
+            let top = ((height - layout.height) / 2).max(0);
+            let mut x = pad + dx;
+            for column in &layout.columns {
+                for (order, cell) in column.cells.iter().enumerate() {
+                    let y = top + order as i32 * (line + layout.row_gap);
+                    let mut slot_x = x;
+                    for (piece, slot) in cell.pieces.iter().zip(&column.slots) {
+                        let at = if piece.right {
+                            slot_x + slot - piece.width
+                        } else {
+                            slot_x
+                        };
+                        text.font(if piece.bold { strong } else { regular }, line);
+                        text.draw(at, y, &piece.text, piece.width, piece.color, 255);
+                        slot_x += slot + gap_piece;
+                    }
                 }
+                x += column.width + gap_column;
             }
-            x += column.width + gap_column;
         }
 
         let size = SIZE {
@@ -787,6 +957,7 @@ fn signature(place: &Placement, layout: &Layout, palette: &BarTheme, backdrop: b
     (place.x, place.y, place.width, place.height).hash(&mut hasher);
     (palette.text, palette.plate, palette.plate_alpha, backdrop).hash(&mut hasher);
     (layout.width, layout.height, layout.hidden, layout.row_gap).hash(&mut hasher);
+    (layout.page, layout.pages).hash(&mut hasher);
     for column in &layout.columns {
         (column.width, &column.slots).hash(&mut hasher);
         for cell in &column.cells {

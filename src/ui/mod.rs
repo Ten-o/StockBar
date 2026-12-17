@@ -50,10 +50,13 @@ pub const WM_BOARD_KEY: u32 = WM_APP + 4;
 const TIMER_MAINTAIN: usize = 1;
 const TIMER_TOAST: usize = 2;
 pub const TIMER_SEARCH: usize = 3;
+const TIMER_SCROLL: usize = 4;
 
 const HOST_CLASS: &str = "StockBarHost";
 /// 贴条位置维护的心跳，兼顾任务栏尺寸变化和亮暗主题切换。
 const MAINTAIN_MS: u32 = 2000;
+/// 轮播翻页的检查粒度：要支撑滑入滑出的逐帧动画，平时空转很便宜。
+const SCROLL_TICK_MS: u32 = 16;
 const TOAST_MS: u32 = 2600;
 /// 输入法打字很密，等一小会儿再发搜索请求。
 const SEARCH_DEBOUNCE_MS: u32 = 260;
@@ -137,6 +140,12 @@ enum Tweak {
     Enabled,
     /// 贴进任务栏内部，还是悬浮在它上面。
     Embed,
+    /// 装不下时自动轮播翻页。
+    Scroll,
+    /// 轮播每页停几秒。
+    ScrollSecs(u32),
+    /// 翻页滑动动画时长（毫秒），0 = 关闭。
+    ScrollMs(u32),
     /// 刷新间隔（秒）。
     Interval(u64),
     /// 非交易时段自动降频。
@@ -226,6 +235,7 @@ impl Host {
             ui.attach(hwnd, state);
         }
         unsafe { SetTimer(hwnd, TIMER_MAINTAIN, MAINTAIN_MS, None) };
+        unsafe { SetTimer(hwnd, TIMER_SCROLL, SCROLL_TICK_MS, None) };
         Ok(Self { hwnd, state })
     }
 
@@ -356,6 +366,13 @@ impl Ui {
         self.sync_tray();
         // `auto` 模式下系统主题随时可能变，两个窗口也得跟上。
         self.resync_theme();
+    }
+
+    /// 轮播翻页：到点才重画，没多页时什么都不做。
+    fn tick_bar(&mut self) {
+        if let Some(bar) = &mut self.bar {
+            bar.tick(&self.snapshot.bar, &self.snapshot, self.toast.as_deref());
+        }
     }
 
     /// 任务栏被重建时，贴在里面的条子会跟着一起没，托盘图标也要重新注册。
@@ -820,6 +837,33 @@ impl Ui {
             true,
             bar.show_change,
         );
+        menu.item_with(
+            look,
+            "自动轮播",
+            Action::Tune(Tweak::Scroll),
+            true,
+            bar.scroll,
+        );
+        let scrolls = menu.submenu(look, "轮播间隔");
+        for secs in [2u32, 3, 5, 10] {
+            menu.item_with(
+                scrolls,
+                &format!("{secs} 秒"),
+                Action::Tune(Tweak::ScrollSecs(secs)),
+                true,
+                secs == bar.scroll_secs,
+            );
+        }
+        let speeds = menu.submenu(look, "滚动速度");
+        for (label, ms) in [("关闭", 0u32), ("快", 120), ("中", 220), ("慢", 360)] {
+            menu.item_with(
+                speeds,
+                label,
+                Action::Tune(Tweak::ScrollMs(ms)),
+                true,
+                ms == bar.scroll_ms,
+            );
+        }
         menu.item(look, "恢复默认外观", Action::Tune(Tweak::Reset));
 
         menu.item_with(
@@ -1040,6 +1084,9 @@ impl Ui {
             Tweak::ShowPct => bar.show_pct = !bar.show_pct,
             Tweak::Enabled => bar.enabled = !bar.enabled,
             Tweak::Embed => bar.embed = !bar.embed,
+            Tweak::Scroll => bar.scroll = !bar.scroll,
+            Tweak::ScrollSecs(secs) => bar.scroll_secs = secs,
+            Tweak::ScrollMs(ms) => bar.scroll_ms = ms,
             // 上面已经单独处理过了。
             Tweak::Interval(_)
             | Tweak::SlowWhenClosed
@@ -1337,6 +1384,9 @@ unsafe extern "system" fn host_proc(
                     TIMER_TOAST => {
                         KillTimer(hwnd, TIMER_TOAST);
                         with_ui(hwnd, |ui| ui.clear_toast());
+                    }
+                    TIMER_SCROLL => {
+                        with_ui(hwnd, |ui| ui.tick_bar());
                     }
                     _ => {}
                 }

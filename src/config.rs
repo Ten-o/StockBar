@@ -47,6 +47,10 @@ const HEADER: &str = "\
 #   columns     左右几列（1~6），每列一只标的，宽度不够会自动减
 #   max_width   最大总宽度（96 DPI 下的像素）；0 = 自动，按行列数和内容决定。
 #               填了具体数字就是硬上限，装不下的标的会被压成「+N」
+#   scroll      true = 装不下时自动轮播翻页，所有标的都能轮到；
+#               false = 只显示前几格，剩下的压成「+N」
+#   scroll_secs 轮播每页停几秒（1~60）
+#   scroll_ms   翻页滑入滑出动画时长（毫秒，0~2000）；0 = 关闭动画直接切换
 #   backdrop    圆角半透明底板，关掉就只剩文字
 #   show_price / show_change / show_pct   显示价格 / 涨跌额 / 涨跌幅
 #   offset_x    水平微调，负数往左挪
@@ -149,6 +153,12 @@ pub struct BarConfig {
     pub show_change: bool,
     pub show_pct: bool,
     pub offset_x: i32,
+    /// 装不下时自动轮播翻页，让每一只标的都能轮到。
+    pub scroll: bool,
+    /// 轮播每页停几秒。
+    pub scroll_secs: u32,
+    /// 翻页滑入滑出动画时长（毫秒），0 = 关闭动画。
+    pub scroll_ms: u32,
 }
 
 impl Default for BarConfig {
@@ -166,6 +176,9 @@ impl Default for BarConfig {
             show_change: false,
             show_pct: true,
             offset_x: 0,
+            scroll: true,
+            scroll_secs: 5,
+            scroll_ms: 220,
         }
     }
 }
@@ -184,6 +197,8 @@ impl BarConfig {
             self.max_width = self.max_width.clamp(120, 4000);
         }
         self.offset_x = self.offset_x.clamp(-4000, 4000);
+        self.scroll_secs = self.scroll_secs.clamp(1, 60);
+        self.scroll_ms = self.scroll_ms.min(2000);
     }
 }
 
@@ -553,6 +568,8 @@ font_size = 99
 max_width = 10
 rows = 9
 columns = 0
+scroll_secs = 0
+scroll_ms = 99999
 "#,
         )
         .unwrap();
@@ -563,8 +580,10 @@ columns = 0
         assert_eq!(cfg.bar.max_width, 120);
         assert_eq!(cfg.bar.rows, 3);
         assert_eq!(cfg.bar.columns, 1);
+        assert_eq!(cfg.bar.scroll_secs, 1);
+        assert_eq!(cfg.bar.scroll_ms, 2000);
         // 没写的字段仍取默认值。
-        assert!(cfg.bar.enabled && cfg.bar.embed);
+        assert!(cfg.bar.enabled && cfg.bar.embed && cfg.bar.scroll);
     }
 
     #[test]
